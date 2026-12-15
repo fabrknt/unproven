@@ -23,9 +23,10 @@ We say plainly what the AI wrote. The point is not to hide it. It is to check it
 ## Use it
 
 ```bash
-cargo install --git https://github.com/fabrknt/unproven --tag v0.2.0
+cargo install --git https://github.com/fabrknt/unproven --tag v0.3.0
 unproven path/to/unproven.toml                  # every row, after a baseline run
 unproven path/to/unproven.toml --only "Close:"  # some rows, while you write them
+unproven path/to/unproven.toml --jobs 4 --record ../rows.jsonl   # a long run (see below)
 ```
 
 The last line counts the rows by kind. The exit code is 1 if any row no longer reads the way
@@ -59,8 +60,35 @@ after a run killed outright, `<file>.unproven-orig` stays next to it; the next r
 Backups and restores are written to a temporary name, synced and renamed, so after a crash the
 file is either the original or the deletion, and a deletion always has its backup.
 
-One run at a time per repository: a run holds `.unproven.lock` in the root and another run there
-stops at once. Add to `.gitignore`:
+### Long runs
+
+When a row takes minutes (a slow build), three options help:
+
+- `--copy` works in a temporary copy of the repository, so you can keep working in it while the run
+  goes on. unproven itself only reads the repository: a row whose `file` leads outside the root (an
+  absolute path, a symlinked directory) is refused. Your commands run in the copy, but one that
+  reaches outside the root by an absolute path or a symlink still reaches the real thing. The copy
+  leaves out the names in `ignore` (default `.git`, `target`, `out`, `cache`, `node_modules`, at
+  any depth), so the first build in it starts from nothing.
+- `--jobs <n>` runs `<n>` rows at once, each in its own copy (it implies `--copy`). Results are
+  printed in the file's order all the same.
+- `--record <file>` writes each row's outcome to `<file>` as soon as it is measured. Run again with
+  the same file and the rows already there are not run again, as long as the code is the same: the
+  record keeps a fingerprint of every file and directory under the root (path, permissions and
+  contents; a symlink by the path it holds, not what it points to; leaving out `ignore`, the
+  record, the `unproven.toml` itself and unproven's own lock and backups), and of the commands and
+  the row's deletion. Anything outside the root that your commands read (a tool's version, a network)
+  is not in it. What a row expects is not part of it, so correcting a row's `tests_fail` compares
+  it again without running it. A run that is stopped (a closed laptop, a cancelled job) is
+  continued from where it stopped; a line it was writing when it stopped is skipped, and that row
+  runs again.
+
+When a row cannot run (a build fails) or the run is stopped, every command still running in any
+copy is stopped (each command runs in a process group of its own) and the copies are removed.
+What a command leaves running in the background after it exits is not followed, as before 0.3.
+
+One run at a time per repository in place: a run holds `.unproven.lock` in the root and another run
+there stops at once (a run with `--copy` does not take it). Add to `.gitignore`:
 
 ```
 .unproven.lock
@@ -85,7 +113,7 @@ own work. Give a Claude Code agent the skill:
 
 ```bash
 mkdir -p .claude/skills/unproven
-curl -fsSL https://raw.githubusercontent.com/fabrknt/unproven/v0.2.0/skills/unproven/SKILL.md \
+curl -fsSL https://raw.githubusercontent.com/fabrknt/unproven/v0.3.0/skills/unproven/SKILL.md \
     -o .claude/skills/unproven/SKILL.md
 ```
 
@@ -114,7 +142,8 @@ any other agent. It lists the traps that made our own rows read wrong.
 
 ## Status
 
-0.2: cargo test and Foundry. Used on two repositories (a Rust/Solana one and a Solidity one).
+0.3: cargo test and Foundry; `--copy`, `--jobs` and `--record` for long runs. Used on three
+repositories (a Rust/Solana one and two Solidity ones; one of them private).
 Planned next: other test runners, and finding the checks automatically (from
 [solinv](https://github.com/psyto/solinv) for Solana programs).
 

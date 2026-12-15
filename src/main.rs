@@ -10,15 +10,17 @@
 //! anything in the repository can tell.
 //!
 //!     unproven <unproven.toml> [--only <text>] [--no-baseline]
+//!              [--copy] [--jobs <n>] [--record <file>]
 //!
 //! Exit codes: 0 every row holds, 1 a row does not, 2 something could not
 //! run (a command failed, a fuzzer never started, a deletion did not apply).
 
-use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,8 +54,15 @@ struct Claims {
     /// Prints how each call ended, one line each:
     /// `PROBE <spec> | <variant> | ok=<bool> | <log> ...`.
     probe: Option<String>,
+    /// Names of files and directories (at any depth) that are neither
+    /// copied by `--copy` nor part of what `--record` compares: build
+    /// output, mostly. Default: `.git`, `target`, `out`, `cache`,
+    /// `node_modules`.
+    ignore: Option<Vec<String>>,
     claim: Vec<Claim>,
 }
+
+const DEFAULT_IGNORE: [&str; 5] = [".git", "target", "out", "cache", "node_modules"];
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +105,7 @@ struct Refused {
     log: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 struct Outcome {
     findings: Vec<String>,
     failed_tests: Vec<String>,
@@ -104,14 +114,71 @@ struct Outcome {
 
 /// The file being edited, so a failure or a signal can put it back.
 static EDITING: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// The fuzzer's process group, so a signal can stop it.
-static FUZZ_PGID: AtomicI32 = AtomicI32::new(0);
+/// The process groups of every command running (build, test, probe, fuzzer),
+/// so a signal or an error can stop them. A group is in here only while its
+/// leader is not reaped (`has_exited` waits without reaping), so its id cannot
+/// have passed to an unrelated process while it can be signalled. Held while a command is spawned and
+/// its group recorded, so a stop cannot fall between the two and leave the
+/// group running; once `STOPPING` is set, nothing more is spawned.
+static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Set by the first thread that ends the run. Any other thread that would
+/// end it, or start a command, waits for the process to exit instead.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The thread that set `STOPPING`, which may go on ending the run (an error
+/// while putting a file back, during a stop, ends it from the same thread).
+static STOPPER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 /// `<root>/.unproven.lock`, held for the whole run: two runs in one
 /// repository would read each other's deletions as the original.
 static LOCK: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// Held while the fuzzer is spawned and its group recorded, so a signal
-/// cannot fall between the two and leave the group running.
-static SPAWNING: Mutex<()> = Mutex::new(());
+/// The directory holding the copies of `--copy`, removed when the run ends.
+static COPIES: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+struct Opts {
+    path: String,
+    only: Option<String>,
+    baseline: bool,
+    copy: bool,
+    jobs: usize,
+    record: Option<PathBuf>,
+}
+
+fn parse_args(args: &[String]) -> Result<Opts, String> {
+    let mut path = None;
+    let mut only = None;
+    let mut baseline = true;
+    let mut copy = false;
+    let mut jobs = 1;
+    let mut record = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--only" => only = Some(it.next().ok_or("--only needs a text")?.clone()),
+            "--no-baseline" => baseline = false,
+            "--copy" => copy = true,
+            "--jobs" => {
+                let v = it.next().ok_or("--jobs needs a number")?;
+                jobs = v
+                    .parse()
+                    .ok()
+                    .filter(|n: &usize| *n >= 1)
+                    .ok_or(format!("--jobs {v}: not a number of 1 or more"))?;
+            }
+            "--record" => record = Some(PathBuf::from(it.next().ok_or("--record needs a file")?)),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if path.is_none() => path = Some(s.to_string()),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    Ok(Opts {
+        path: path.ok_or("no unproven.toml given")?,
+        only,
+        baseline,
+        // Several rows at once cannot share one working tree.
+        copy: copy || jobs > 1,
+        jobs,
+        record,
+    })
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -123,31 +190,33 @@ fn main() {
         println!("unproven {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let Some(path) = args.first().filter(|a| !a.starts_with('-')) else {
-        eprintln!("{USAGE}");
+    let opts = parse_args(&args).unwrap_or_else(|e| {
+        eprintln!("unproven: {e}\n\n{USAGE}");
         std::process::exit(2);
-    };
-    let only = args
-        .iter()
-        .position(|a| a == "--only")
-        .and_then(|i| args.get(i + 1));
-    let baseline = !args.iter().any(|a| a == "--no-baseline");
+    });
+    let path = opts.path.as_str();
 
     // Ctrl-C, a cancelled CI job or a panic must not leave a check deleted.
     // These keep the backup: the main thread may still be writing.
     ctrlc::set_handler(|| {
-        stop_fuzzer();
+        begin_stop();
+        stop_all_groups();
         put_back(true);
+        remove_copies();
         release_lock();
         std::process::exit(130);
     })
     .unwrap_or_else(|e| die(&format!("signal handler: {e}")));
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        stop_fuzzer();
+        begin_stop();
+        stop_all_groups();
         put_back(true);
+        remove_copies();
         release_lock();
         default_hook(info);
+        // A panic in a worker must not leave the others running.
+        std::process::exit(101);
     }));
 
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
@@ -175,7 +244,10 @@ fn main() {
         }
     }
 
-    take_lock(&root);
+    // With --copy the repository is only read, so it needs no lock.
+    if !opts.copy {
+        take_lock(&root);
+    }
 
     // A file is replaced by renaming over it, which would turn a symlink
     // into a copy and leave its target changed.
@@ -189,9 +261,29 @@ fn main() {
         }
     }
 
+    // With --copy, a claim's file must be inside the root once every symlink
+    // is resolved: a symlinked directory or an absolute path would lead the
+    // deletion out of the copy, into the repository or elsewhere.
+    if opts.copy {
+        for c in &claims.claim {
+            inside(&root, &c.file);
+        }
+    }
+
     // A run killed half-way leaves a backup; put the original back first.
+    // With --copy the repository is not written to, so it is left to a run
+    // in place: copying it now would copy the deletion.
     for c in &claims.claim {
-        restore_backup(&root.join(&c.file));
+        let file = root.join(&c.file);
+        if !opts.copy {
+            restore_backup(&file);
+        } else if backup_of(&file).exists() {
+            die(&format!(
+                "{} is left from an interrupted run in place; run once without --copy to put {} back",
+                backup_of(&file).display(),
+                c.file
+            ));
+        }
     }
     // Every deletion must apply before anything runs.
     for c in &claims.claim {
@@ -200,6 +292,7 @@ fn main() {
         delete_check(&src, c).unwrap_or_else(|e| die(&format!("{}: {e}", c.row)));
     }
 
+    let only = opts.only.as_ref();
     let selected: Vec<&Claim> = claims
         .claim
         .iter()
@@ -225,12 +318,75 @@ fn main() {
         }
     }
 
-    for cmd in &claims.prepare {
-        run_ok(&root, cmd);
+    let ignore: Vec<String> = claims
+        .ignore
+        .clone()
+        .unwrap_or_else(|| DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect());
+    let record_path = opts.record.as_deref().map(absolute_file);
+    // The record and the claims file are not the code: a row whose
+    // expectation is corrected keeps its outcome.
+    let toml_path = absolute_file(Path::new(path));
+    let skip: Vec<PathBuf> = record_path
+        .iter()
+        .cloned()
+        .chain(std::iter::once(toml_path))
+        .collect();
+    // What the code is now: a recorded row counts only for the same code.
+    let source = (record_path.is_some() || opts.copy)
+        .then(|| fingerprint(&root, &walk(&root, &ignore, &skip)));
+    let record = record_path
+        .as_ref()
+        .map(|p| Record::open(p, source.clone().unwrap_or_default()));
+    let base_key = commands_key(&claims, None);
+    let keys: Vec<String> = selected
+        .iter()
+        .map(|c| commands_key(&claims, Some(c)))
+        .collect();
+    let recorded = |key: &str| record.as_ref().and_then(|r| r.done.get(key).cloned());
+
+    let mut outs: Vec<Option<Outcome>> = keys.iter().map(|k| recorded(k)).collect();
+    let pending: Vec<usize> = (0..selected.len()).filter(|&i| outs[i].is_none()).collect();
+    let base_recorded = recorded(&base_key);
+    let need_baseline = opts.baseline && base_recorded.is_none();
+    if let Some(p) = &record_path {
+        eprintln!(
+            "{} of {} row(s) from {}",
+            selected.len() - pending.len(),
+            selected.len(),
+            p.display()
+        );
     }
-    if baseline {
-        run_ok(&root, &claims.build);
-        let out = measure(&root, &claims, None);
+    let work = need_baseline || !pending.is_empty();
+
+    // Where the rows run: the repository itself, or copies of it.
+    let dirs: Vec<PathBuf> = match (opts.copy, work) {
+        (false, _) => vec![root.clone()],
+        (true, false) => vec![],
+        (true, true) => make_copies(
+            &root,
+            &ignore,
+            &skip,
+            opts.jobs.min(pending.len()).max(1),
+            source.as_deref().unwrap_or_default(),
+            &claims
+                .claim
+                .iter()
+                .map(|c| c.file.as_str())
+                .collect::<Vec<_>>(),
+        ),
+    };
+    if work {
+        for dir in &dirs {
+            for cmd in &claims.prepare {
+                run_ok(dir, cmd);
+            }
+        }
+    }
+    if opts.baseline {
+        let out = base_recorded.unwrap_or_else(|| {
+            run_ok(&dirs[0], &claims.build);
+            measure(&dirs[0], &claims, None)
+        });
         if !out.findings.is_empty() || !out.failed_tests.is_empty() {
             println!(
                 "BASELINE the code as it is: findings {:?}, failed tests {:?}",
@@ -238,40 +394,67 @@ fn main() {
             );
             finish(1);
         }
+        // Only a clean baseline is kept: a failing one is run again.
+        if let (Some(r), true) = (&record, need_baseline) {
+            r.save(&base_key, &out);
+        }
         println!("baseline: no finding, every test passes");
     }
 
+    // Results are printed in the file's order, each as soon as every row
+    // before it is done.
+    let printed = Mutex::new(0usize);
+    let print_ready = |outs: &[Option<Outcome>], printed: &mut usize| {
+        while let Some(Some(out)) = outs.get(*printed) {
+            print_row(selected[*printed], out);
+            *printed += 1;
+        }
+    };
+    print_ready(
+        &outs,
+        &mut printed.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    let board = Mutex::new(std::mem::take(&mut outs));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for dir in &dirs {
+            let (board, next, printed, pending, keys) = (&board, &next, &printed, &pending, &keys);
+            let (claims, selected, record) = (&claims, &selected, &record);
+            s.spawn(move || {
+                while let Some(&i) = pending.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let c = selected[i];
+                    eprintln!("[{}/{}] {} ...", i + 1, selected.len(), c.row);
+                    let out = run_row(dir, claims, c, !opts.copy);
+                    if let Some(r) = record {
+                        r.save(&keys[i], &out);
+                    }
+                    let mut board = board.lock().unwrap_or_else(|e| e.into_inner());
+                    board[i] = Some(out);
+                    print_ready(
+                        &board,
+                        &mut printed.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            });
+        }
+    });
+    // Leave the code built as it is in the repository.
+    if !opts.copy && work {
+        run_ok(&root, &claims.build);
+    }
+    // The copies are removed by `finish`, after what the commands left
+    // running there is stopped.
+
+    let outs = board.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut tally = [0usize; 4];
     let mut mismatched = 0;
-    for (i, c) in selected.iter().enumerate() {
-        eprintln!("[{}/{}] {} ...", i + 1, selected.len(), c.row);
-        let file = root.join(&c.file);
-        let original =
-            std::fs::read_to_string(&file).unwrap_or_else(|e| die(&format!("{}: {e}", c.file)));
-        let mutated =
-            delete_check(&original, c).unwrap_or_else(|e| die(&format!("{}: {e}", c.row)));
-        apply(&file, &original, &mutated);
-        run_ok(&root, &claims.build);
-        let out = measure(&root, &claims, Some(c));
-        put_back(false);
-
-        let problems = compare(c, &out);
+    for (c, out) in selected.iter().zip(&outs) {
         tally[kind(c) as usize] += 1;
-        if problems.is_empty() {
-            println!("ok       {}  [{}]", c.row, kind(c).label());
-            if let Some(why) = evidence(c, &out) {
-                println!("           {why}");
-            }
-        } else {
+        let out = out.as_ref().expect("every row ran");
+        if !compare(c, out).is_empty() {
             mismatched += 1;
-            println!("MISMATCH {}", c.row);
-            for p in problems {
-                println!("           {p}");
-            }
         }
     }
-    // Leave the code built as it is in the repository.
-    run_ok(&root, &claims.build);
 
     println!(
         "{} by the fuzzer, {} by a test only, {} refused by something else, {} unproven",
@@ -285,18 +468,371 @@ fn main() {
         println!("{mismatched} row(s) measured differently, {missing} row(s) missing from a page");
         finish(1);
     }
-    release_lock();
+    // Ends whatever the commands left running, and lets go of the lock.
+    finish(0);
+}
+
+/// Deletes the row's check in `dir`, rebuilds, measures, and puts the check
+/// back. In place, the original is backed up first (see `apply`); in a copy
+/// it is simply written back, since the copy is thrown away on any failure.
+fn run_row(dir: &Path, claims: &Claims, c: &Claim, in_place: bool) -> Outcome {
+    let file = dir.join(&c.file);
+    let original =
+        std::fs::read_to_string(&file).unwrap_or_else(|e| die(&format!("{}: {e}", c.file)));
+    let mutated = delete_check(&original, c).unwrap_or_else(|e| die(&format!("{}: {e}", c.row)));
+    if in_place {
+        apply(&file, &original, &mutated);
+    } else {
+        durable_replace(&file, mutated.as_bytes())
+            .unwrap_or_else(|e| die(&format!("{}: {e}", file.display())));
+    }
+    run_ok(dir, &claims.build);
+    let out = measure(dir, claims, Some(c));
+    if in_place {
+        put_back(false);
+    } else {
+        durable_replace(&file, original.as_bytes())
+            .unwrap_or_else(|e| die(&format!("{}: {e}", file.display())));
+    }
+    out
+}
+
+fn print_row(c: &Claim, out: &Outcome) {
+    let problems = compare(c, out);
+    if problems.is_empty() {
+        println!("ok       {}  [{}]", c.row, kind(c).label());
+        if let Some(why) = evidence(c, out) {
+            println!("           {why}");
+        }
+    } else {
+        println!("MISMATCH {}", c.row);
+        for p in problems {
+            println!("           {p}");
+        }
+    }
+}
+
+/// Each row's outcome, kept as it is measured, one JSON line each, so a run
+/// that is stopped can be continued. A line counts only for the code it was
+/// measured on (`source`) and the same commands and deletion (`key`); what
+/// the row expects is not part of the key, so a row whose expectation is
+/// corrected is compared again without being run again.
+struct Record {
+    file: Mutex<std::fs::File>,
+    source: String,
+    done: HashMap<String, Outcome>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    source: String,
+    key: String,
+    #[serde(flatten)]
+    outcome: Outcome,
+}
+
+impl Record {
+    fn open(path: &Path, source: String) -> Record {
+        let old = match std::fs::read(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => die(&format!("{}: {e}", path.display())),
+        };
+        // A line cut short by a killed run does not parse (it may end inside
+        // a character), and is skipped on its own.
+        let done = old
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Entry>(l).ok())
+            .filter(|e| e.source == source)
+            .map(|e| (e.key, e.outcome))
+            .collect();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+        // Start on a line of its own after a line cut short.
+        if old.last().is_some_and(|b| *b != b'\n') {
+            file.write_all(b"\n")
+                .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+        }
+        Record {
+            file: Mutex::new(file),
+            source,
+            done,
+        }
+    }
+
+    fn save(&self, key: &str, outcome: &Outcome) {
+        let line = serde_json::to_string(&Entry {
+            source: self.source.clone(),
+            key: key.to_string(),
+            outcome: outcome.clone(),
+        })
+        .unwrap_or_else(|e| die(&format!("record: {e}")));
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.write_all(format!("{line}\n").as_bytes())
+            .and_then(|_| f.sync_data())
+            .unwrap_or_else(|e| die(&format!("record: {e}")));
+    }
+}
+
+/// `path` made absolute through its (existing) directory, so it can be
+/// compared with the paths `walk` sees.
+fn absolute_file(path: &Path) -> PathBuf {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let dir = dir
+        .canonicalize()
+        .unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+    match path.file_name() {
+        Some(name) => dir.join(name),
+        None => die(&format!("{}: not a file name", path.display())),
+    }
+}
+
+/// unproven's own files, which are never part of the code.
+fn is_ours(name: &str) -> bool {
+    name == ".unproven.lock"
+        || name.ends_with(".unproven-orig")
+        || name.ends_with(".unproven-orig.partial")
+        || name.ends_with(".unproven-restore")
+}
+
+/// Every file and directory under `root` (relative, sorted, a directory
+/// before what is in it), leaving out `ignore`d names at any depth,
+/// unproven's own files and the absolute paths in `skip`. A symlink is listed
+/// as itself, not followed.
+fn walk(root: &Path, ignore: &[String], skip: &[PathBuf]) -> Vec<PathBuf> {
+    fn into(root: &Path, rel: &Path, ignore: &[String], skip: &[PathBuf], out: &mut Vec<PathBuf>) {
+        let dir = root.join(rel);
+        let entries =
+            std::fs::read_dir(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+        for e in entries {
+            let e = e.unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+            let name = e.file_name();
+            let name_s = name.to_string_lossy();
+            if ignore.iter().any(|i| *i == name_s) || is_ours(&name_s) {
+                continue;
+            }
+            let rel = rel.join(&name);
+            if skip.contains(&root.join(&rel)) {
+                continue;
+            }
+            let ft = e
+                .file_type()
+                .unwrap_or_else(|e| die(&format!("{}: {e}", rel.display())));
+            if ft.is_dir() {
+                out.push(rel.clone());
+                into(root, &rel, ignore, skip, out);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = vec![];
+    into(root, Path::new(""), ignore, skip, &mut out);
+    out.sort();
+    out
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// One field, length first, so two fields cannot read as another two.
+fn field(h: &mut u64, bytes: &[u8]) {
+    fnv(h, &(bytes.len() as u64).to_le_bytes());
+    fnv(h, bytes);
+}
+
+/// The paths, permissions and contents of `files` under `root` (a symlink by
+/// its target, a directory by its permissions).
+/// Not cryptographic: it tells a changed tree from the same one, nothing
+/// more.
+fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
+    let mut h = FNV_OFFSET;
+    for rel in files {
+        let abs = root.join(rel);
+        field(&mut h, rel.as_os_str().as_encoded_bytes());
+        let meta = std::fs::symlink_metadata(&abs)
+            .unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
+        use std::os::unix::fs::PermissionsExt;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&abs)
+                .unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
+            field(&mut h, b"L");
+            field(&mut h, target.as_os_str().as_encoded_bytes());
+        } else if meta.is_dir() {
+            field(&mut h, b"D");
+            field(&mut h, &(meta.permissions().mode() & 0o7777).to_le_bytes());
+        } else {
+            let bytes =
+                std::fs::read(&abs).unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
+            field(&mut h, b"F");
+            field(&mut h, &(meta.permissions().mode() & 0o7777).to_le_bytes());
+            field(&mut h, &bytes);
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// What decides a measurement besides the code: the commands, and for a row
+/// its deletion and what the run is told to look for (a fuzzer stops at the
+/// expected finding; a probe runs only for a row that names one).
+fn commands_key(claims: &Claims, c: Option<&Claim>) -> String {
+    let mut h = FNV_OFFSET;
+    for s in [
+        claims.build.as_str(),
+        claims.test.as_str(),
+        &format!("{:?}", claims.test_format),
+        &format!("{:?}", claims.fuzz),
+        &claims.fuzz_seconds.to_string(),
+        &claims.fuzz_alive,
+        &format!("{:?}", claims.probe),
+        &format!("{:?}", claims.prepare),
+    ] {
+        field(&mut h, s.as_bytes());
+    }
+    match c {
+        None => field(&mut h, b"baseline"),
+        Some(c) => {
+            for s in [
+                c.file.as_str(),
+                &c.in_fn,
+                &c.find,
+                &c.replace,
+                &format!("{:?}", c.fuzz),
+                &c.refused.is_some().to_string(),
+            ] {
+                field(&mut h, s.as_bytes());
+            }
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// `n` copies of `root` in a new temporary directory, each checked to be the
+/// code `source` was taken from.
+fn make_copies(
+    root: &Path,
+    ignore: &[String],
+    skip: &[PathBuf],
+    n: usize,
+    source: &str,
+    claim_files: &[&str],
+) -> Vec<PathBuf> {
+    let base = std::env::temp_dir().join(format!("unproven-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap_or_else(|e| die(&format!("{}: {e}", base.display())));
+    let base = base
+        .canonicalize()
+        .unwrap_or_else(|e| die(&format!("{}: {e}", base.display())));
+    *COPIES.lock().unwrap_or_else(|e| e.into_inner()) = Some(base.clone());
+    let files = walk(root, ignore, skip);
+    (0..n)
+        .map(|k| {
+            let dst = base.join(format!("w{k}"));
+            for rel in &files {
+                copy_entry(&root.join(rel), &dst.join(rel));
+            }
+            // Directories take their permissions last, deepest first, so a
+            // read-only one is filled before it is closed.
+            for rel in files.iter().rev() {
+                set_dir_mode(&root.join(rel), &dst.join(rel));
+            }
+            if fingerprint(&dst, &walk(&dst, ignore, &[])) != source {
+                die("the repository changed while it was being copied; run again");
+            }
+            for file in claim_files {
+                inside(&dst, file);
+            }
+            eprintln!("copy {}: {}", k + 1, dst.display());
+            dst
+        })
+        .collect()
+}
+
+/// `rel` under `dir`, every symlink resolved, is still inside `dir`.
+fn inside(dir: &Path, rel: &str) {
+    let resolved = dir
+        .join(rel)
+        .canonicalize()
+        .unwrap_or_else(|e| die(&format!("{rel}: {e}")));
+    if Path::new(rel).is_absolute() || !resolved.starts_with(dir) {
+        die(&format!(
+            "{rel}: leads outside {} (to {}); --copy edits only files inside the root",
+            dir.display(),
+            resolved.display()
+        ));
+    }
+}
+
+fn copy_entry(from: &Path, to: &Path) {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+    }
+    let meta = std::fs::symlink_metadata(from)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", from.display())));
+    let done = if meta.is_dir() {
+        std::fs::create_dir_all(to)
+    } else if meta.file_type().is_symlink() {
+        std::fs::read_link(from).and_then(|t| std::os::unix::fs::symlink(t, to))
+    } else {
+        std::fs::copy(from, to).map(|_| ())
+    };
+    done.unwrap_or_else(|e| die(&format!("{} -> {}: {e}", from.display(), to.display())));
+}
+
+fn set_dir_mode(from: &Path, to: &Path) {
+    let meta = std::fs::symlink_metadata(from)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", from.display())));
+    if meta.is_dir() {
+        std::fs::set_permissions(to, meta.permissions())
+            .unwrap_or_else(|e| die(&format!("{}: {e}", to.display())));
+    }
+}
+
+fn remove_copies() {
+    if let Some(base) = COPIES.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // A directory copied read-only is opened up first, or its contents
+        // could not be removed.
+        fn open_up(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    open_up(&e.path());
+                }
+            }
+        }
+        open_up(&base);
+        let _ = std::fs::remove_dir_all(base);
+    }
 }
 
 const USAGE: &str = "usage: unproven <unproven.toml> [--only <text>] [--no-baseline]
+                [--copy] [--jobs <n>] [--record <file>]
 
 Deletes each check listed in <unproven.toml> in turn, rebuilds, reruns the
 tests (and the fuzzer and probe, if configured), and says for each row
 whether it still reads the way the file says.
 
-  --only <text>   run only the rows whose `row` contains <text>
-  --no-baseline   skip the run on the unchanged code first
-  -h, --help      this text
+  --only <text>     run only the rows whose `row` contains <text>
+  --no-baseline     skip the run on the unchanged code first
+  --copy            work in a temporary copy; the repository is only read
+  --jobs <n>        run <n> rows at once, each in its own copy (implies --copy)
+  --record <file>   keep each row's outcome in <file>; a later run with the
+                    same file and the same code reuses it instead of running
+                    the row again
+  -h, --help        this text
   -V, --version   the version
 
 Exit codes: 0 every row holds, 1 a row does not, 2 something could not run.
@@ -644,7 +1180,7 @@ fn fuzz(
 ) -> Result<Vec<String>, String> {
     use std::os::unix::process::CommandExt;
     let spawned = {
-        let _g = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut groups = spawn_lock();
         let spawned = Command::new("sh")
             .arg("-c")
             .arg(format!("{cmd} 2>&1"))
@@ -653,11 +1189,12 @@ fn fuzz(
             .process_group(0)
             .spawn();
         if let Ok(child) = &spawned {
-            FUZZ_PGID.store(child.id() as i32, Ordering::SeqCst);
+            groups.push(child.id() as i32);
         }
         spawned
     };
     let mut child = spawned.map_err(|e| format!("{cmd}: {e}"))?;
+    let pgid = child.id() as i32;
     let stdout = child.stdout.take().expect("piped");
     let (tx, rx) = mpsc::channel();
     // Bytes, not `lines()`: output that is not UTF-8 is read lossily
@@ -707,10 +1244,11 @@ fn fuzz(
         }
     };
     loop {
-        let gone = match child.try_wait() {
-            Ok(status) => status.is_some(),
+        let gone = match has_exited(pgid, false) {
+            Ok(gone) => gone,
             Err(e) => {
-                stop_fuzzer();
+                stop_group(pgid, FUZZ_GRACE);
+                forget_group(pgid);
                 return Err(format!("waiting for `{cmd}`: {e}"));
             }
         };
@@ -746,7 +1284,7 @@ fn fuzz(
             }
         }
     }
-    stop_fuzzer();
+    stop_group(pgid, FUZZ_GRACE);
     // Stopped at the clock: read everything it wrote before it stopped, to
     // the end of the pipe, so a finding printed just before the deadline is
     // not lost. If the pipe does not close, the output is not known whole.
@@ -762,15 +1300,17 @@ fn fuzz(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    forget_group(pgid);
                     let _ = child.wait();
-                    FUZZ_PGID.store(0, Ordering::SeqCst);
                     return Err(format!("`{cmd}` was stopped, but its output did not close"));
                 }
             }
         }
     }
+    // Let go of the group before its leader is reaped: after that the id is
+    // no longer ours to signal.
+    forget_group(pgid);
     let status = child.wait();
-    FUZZ_PGID.store(0, Ordering::SeqCst);
     let status = status.map_err(|e| format!("waiting for `{cmd}`: {e}"))?;
     // A finding the row expects shows the fuzzer ran. Anything else must
     // have run to the clock, saying all along that it was alive.
@@ -793,48 +1333,161 @@ fn fuzz(
     Ok(findings)
 }
 
-/// Interrupts the fuzzer's process group, then kills whatever is left.
-fn stop_fuzzer() {
-    let _g = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    let pgid = FUZZ_PGID.load(Ordering::SeqCst);
-    if pgid <= 0 {
-        return;
-    }
-    let group = format!("-{pgid}");
-    let _ = Command::new("kill")
-        .args(["-INT", "--", &group])
-        .stderr(Stdio::null())
-        .status();
-    let stop = Instant::now() + Duration::from_secs(10);
-    // The group is gone when `kill -0` finds no process in it.
-    while Instant::now() < stop {
-        let gone = !Command::new("kill")
-            .args(["-0", "--", &group])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if gone {
+/// Marks the run as ending. A second caller (another worker's error, a
+/// signal during a stop) waits for the first to exit the process.
+fn begin_stop() {
+    let me = std::thread::current().id();
+    let mut stopper = STOPPER.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        if *stopper == Some(me) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        drop(stopper);
+        loop {
+            std::thread::park();
+        }
     }
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &group])
-        .stderr(Stdio::null())
-        .status();
+    *stopper = Some(me);
 }
 
+/// `GROUPS`, to spawn a command under; once the run is ending, waits for the
+/// exit instead, so nothing new starts.
+fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
+    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.load(Ordering::SeqCst) {
+        drop(groups);
+        loop {
+            std::thread::park();
+        }
+    }
+    groups
+}
+
+/// Stops every running command (on a signal or an error).
+fn stop_all_groups() {
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let all: Vec<i32> = groups.drain(..).collect();
+    stop_groups(&all, 1);
+}
+
+fn forget_group(pgid: i32) {
+    GROUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|g| *g != pgid);
+}
+
+/// Whether `pid`, a child of ours, has exited (waiting for it if `block`),
+/// without reaping it: until it is reaped, its id, and its group's, cannot
+/// pass to another process.
+fn has_exited(pid: i32, block: bool) -> std::io::Result<bool> {
+    // Zeroed, so `si_pid` stays 0 when WNOHANG finds nothing.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+    loop {
+        // SAFETY: `info` is a valid, writable siginfo_t.
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if r == 0 {
+            return Ok(si_pid(&info) != 0);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn si_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: filled in by waitid for a child that exited, or zeroed.
+    unsafe { info.si_pid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn si_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    info.si_pid
+}
+
+/// Whether any process is left in the group.
+fn group_alive(pgid: i32) -> bool {
+    Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Seconds a fuzzer is given after SIGINT to stop on its own, as before 0.3.
+const FUZZ_GRACE: u64 = 9;
+
+/// Interrupts a command's process group, then terminates and finally kills
+/// whatever is left after `grace` seconds. SIGINT alone is not enough: a
+/// non-interactive shell starts its background jobs with SIGINT ignored, and
+/// a shell waiting on a child can outlive SIGTERM.
+fn stop_group(pgid: i32, grace: u64) {
+    stop_groups(&[pgid], grace);
+}
+
+/// `stop_group` for several groups at once: each signal goes to all of
+/// them, then the wait is shared.
+fn stop_groups(pgids: &[i32], grace: u64) {
+    let mut left: Vec<i32> = pgids.iter().copied().filter(|p| *p > 0).collect();
+    for (signal, wait) in [("-INT", grace), ("-TERM", 1), ("-KILL", 0)] {
+        for pgid in &left {
+            let _ = Command::new("kill")
+                .args([signal, "--", &format!("-{pgid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+        let stop = Instant::now() + Duration::from_secs(wait);
+        // A group is gone when `kill -0` finds no process in it.
+        loop {
+            left.retain(|p| group_alive(*p));
+            if left.is_empty() || Instant::now() >= stop {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if left.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Runs `cmd` in a process group of its own, known to `GROUPS` while it
+/// runs, so an error elsewhere or a signal stops it before copies are
+/// removed. Something it leaves running in the background after it exits
+/// is not followed.
 fn output(root: &Path, cmd: &str) -> (bool, String) {
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{cmd} 2>&1"))
-        .current_dir(root)
-        .output()
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let child = {
+        let mut groups = spawn_lock();
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{cmd} 2>&1"))
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn();
+        if let Ok(c) = &child {
+            groups.push(c.id() as i32);
+        }
+        child
+    };
+    let mut child = child.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    let pgid = child.id() as i32;
+    let mut out = vec![];
+    let read = child.stdout.take().expect("piped").read_to_end(&mut out);
+    // Exited, not yet reaped: the group is let go while its id is still ours.
+    let exited = has_exited(pgid, true);
+    forget_group(pgid);
+    let status = child.wait();
+    read.and(exited)
         .unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    )
+    let status = status.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    (status.success(), String::from_utf8_lossy(&out).into_owned())
 }
 
 fn run_ok(root: &Path, cmd: &str) {
@@ -941,6 +1594,9 @@ fn put_back(keep_backup: bool) {
             }
         }
         _ => {
+            // Let go of the lock first: a stop already under way (a signal)
+            // needs it to finish, and this thread would wait for that stop.
+            drop(editing);
             eprintln!(
                 "unproven: could not put {} back; the original is in {}",
                 file.display(),
@@ -1055,14 +1711,22 @@ fn default_fuzz_alive() -> String {
 }
 
 fn die(msg: &str) -> ! {
+    begin_stop();
     eprintln!("unproven: {msg}");
-    stop_fuzzer();
+    stop_all_groups();
     put_back(false);
-    finish(2);
+    end(2);
 }
 
 fn finish(code: i32) -> ! {
+    begin_stop();
+    stop_all_groups();
+    end(code);
+}
+
+fn end(code: i32) -> ! {
     release_lock();
+    remove_copies();
     std::process::exit(code);
 }
 
@@ -1160,7 +1824,6 @@ mod tests {
 
     #[test]
     fn a_fuzzer_that_did_not_run_is_an_error() {
-        // One test, so the runs do not share FUZZ_PGID.
         let dir = std::env::temp_dir();
         let alive = "[FUZZ_PULSE]";
         let pulse = "while true; do echo '[FUZZ_PULSE]'; sleep 0.2; done";

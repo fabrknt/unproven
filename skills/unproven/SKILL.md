@@ -73,6 +73,10 @@ Write your prediction for a row before you run it. Then:
 unproven unproven.toml --no-baseline --only "<part of the row>"
 ```
 
+For every row at once when a row takes minutes, run it beside your work and let it survive a stop:
+`unproven unproven.toml --jobs 4 --record ../rows.jsonl` (each row in its own copy of the
+repository; run the same line again to continue, and after you correct a row's expectation).
+
 On `ok` the CLI prints what it was decided on (the finding, the failed tests, or the probe line);
 copy the wording for the table from there. On `MISMATCH` it prints what it saw. Read it, find out why, and fix the row or your
 understanding, not the CLI's verdict. The rows you predicted wrong are what you did not

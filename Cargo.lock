@@ -252,6 +252,7 @@ name = "unproven"
 version = "0.3.0"
 dependencies = [
  "ctrlc",
+ "libc",
  "serde",
  "serde_json",
  "toml",

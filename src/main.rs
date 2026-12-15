@@ -115,20 +115,12 @@ struct Outcome {
 /// The file being edited, so a failure or a signal can put it back.
 static EDITING: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The process groups of every command running (build, test, probe, fuzzer),
-/// so a signal or an error can stop them. Held while a command is spawned and
+/// so a signal or an error can stop them. A group is in here only while its
+/// leader is not reaped (`has_exited` waits without reaping), so its id cannot
+/// have passed to an unrelated process while it can be signalled. Held while a command is spawned and
 /// its group recorded, so a stop cannot fall between the two and leave the
 /// group running; once `STOPPING` is set, nothing more is spawned.
-static GROUPS: Mutex<Vec<Group>> = Mutex::new(Vec::new());
-
-/// A process group unproven started. A group id is a process id, and once a
-/// group is empty the id can be handed to an unrelated process, which a later
-/// signal would then reach. So a group is signalled only while it is pinned:
-/// by its `pin`, a process of ours that sleeps in it until the group is
-/// stopped, or (a fuzzer) by its leader, not reaped until it is stopped.
-struct Group {
-    pgid: i32,
-    pin: Option<std::process::Child>,
-}
+static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// Set by the first thread that ends the run. Any other thread that would
 /// end it, or start a command, waits for the process to exit instead.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -1197,10 +1189,7 @@ fn fuzz(
             .process_group(0)
             .spawn();
         if let Ok(child) = &spawned {
-            groups.push(Group {
-                pgid: child.id() as i32,
-                pin: None,
-            });
+            groups.push(child.id() as i32);
         }
         spawned
     };
@@ -1255,8 +1244,8 @@ fn fuzz(
         }
     };
     loop {
-        let gone = match child.try_wait() {
-            Ok(status) => status.is_some(),
+        let gone = match has_exited(pgid, false) {
+            Ok(gone) => gone,
             Err(e) => {
                 stop_group(pgid, FUZZ_GRACE);
                 forget_group(pgid);
@@ -1363,7 +1352,7 @@ fn begin_stop() {
 
 /// `GROUPS`, to spawn a command under; once the run is ending, waits for the
 /// exit instead, so nothing new starts.
-fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<Group>> {
+fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
     let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
     if STOPPING.load(Ordering::SeqCst) {
         drop(groups);
@@ -1377,25 +1366,46 @@ fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<Group>> {
 /// Stops every running command (on a signal or an error).
 fn stop_all_groups() {
     let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    let all: Vec<Group> = groups.drain(..).collect();
-    stop_groups(all, 1);
+    let all: Vec<i32> = groups.drain(..).collect();
+    stop_groups(&all, 1);
 }
 
-/// Takes the group out of `GROUPS`, so nothing signals it any more.
-fn forget_group(pgid: i32) -> Option<Group> {
-    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = groups.iter().position(|g| g.pgid == pgid)?;
-    Some(groups.remove(i))
+fn forget_group(pgid: i32) {
+    GROUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|g| *g != pgid);
 }
 
-/// The processes in the group, by `pgrep -g`.
-fn group_members(pgid: i32) -> usize {
-    Command::new("pgrep")
-        .args(["-g", &pgid.to_string()])
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-        .unwrap_or(0)
+/// Whether `pid`, a child of ours, has exited (waiting for it if `block`),
+/// without reaping it: until it is reaped, its id, and its group's, cannot
+/// pass to another process.
+fn has_exited(pid: i32, block: bool) -> std::io::Result<bool> {
+    // Zeroed, so `si_pid` stays 0 when WNOHANG finds nothing.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+    loop {
+        // SAFETY: `info` is a valid, writable siginfo_t.
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if r == 0 {
+            return Ok(si_pid(&info) != 0);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn si_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: filled in by waitid for a child that exited, or zeroed.
+    unsafe { info.si_pid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn si_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    info.si_pid
 }
 
 /// Whether any process is left in the group.
@@ -1415,31 +1425,24 @@ const FUZZ_GRACE: u64 = 9;
 /// non-interactive shell starts its background jobs with SIGINT ignored, and
 /// a shell waiting on a child can outlive SIGTERM.
 fn stop_group(pgid: i32, grace: u64) {
-    stop_groups(vec![Group { pgid, pin: None }], grace);
+    stop_groups(&[pgid], grace);
 }
 
 /// `stop_group` for several groups at once: each signal goes to all of
 /// them, then the wait is shared.
-fn stop_groups(groups: Vec<Group>, grace: u64) {
-    let mut left: Vec<Group> = groups.into_iter().filter(|g| g.pgid > 0).collect();
+fn stop_groups(pgids: &[i32], grace: u64) {
+    let mut left: Vec<i32> = pgids.iter().copied().filter(|p| *p > 0).collect();
     for (signal, wait) in [("-INT", grace), ("-TERM", 1), ("-KILL", 0)] {
-        for g in &left {
+        for pgid in &left {
             let _ = Command::new("kill")
-                .args([signal, "--", &format!("-{}", g.pgid)])
+                .args([signal, "--", &format!("-{pgid}")])
                 .stderr(Stdio::null())
                 .status();
         }
         let stop = Instant::now() + Duration::from_secs(wait);
-        // A group is gone when `kill -0` finds no process in it. A pin that
-        // has exited is reaped, or it would stay in the group as a zombie;
-        // a group with members left goes on existing without it.
+        // A group is gone when `kill -0` finds no process in it.
         loop {
-            left.retain_mut(|g| {
-                if let Some(pin) = &mut g.pin {
-                    let _ = pin.try_wait();
-                }
-                group_alive(g.pgid)
-            });
+            left.retain(|p| group_alive(*p));
             if left.is_empty() || Instant::now() >= stop {
                 break;
             }
@@ -1453,55 +1456,38 @@ fn stop_groups(groups: Vec<Group>, grace: u64) {
 
 /// Runs `cmd` in a process group of its own, known to `GROUPS` while it
 /// runs, so an error elsewhere or a signal stops it before copies are
-/// removed.
+/// removed. Something it leaves running in the background after it exits
+/// is not followed.
 fn output(root: &Path, cmd: &str) -> (bool, String) {
+    use std::io::Read;
     use std::os::unix::process::CommandExt;
-    let spawned = {
+    let child = {
         let mut groups = spawn_lock();
-        // The pin first: the group is named after it and lives as long as it.
-        let pin = Command::new("sleep")
-            .arg("2147483647")
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{cmd} 2>&1"))
+            .current_dir(root)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
             .process_group(0)
             .spawn();
-        pin.and_then(|pin| {
-            let pgid = pin.id() as i32;
-            groups.push(Group {
-                pgid,
-                pin: Some(pin),
-            });
-            Command::new("sh")
-                .arg("-c")
-                .arg(format!("{cmd} 2>&1"))
-                .current_dir(root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .process_group(pgid)
-                .spawn()
-                .map(|child| (pgid, child))
-        })
-    };
-    let (pgid, child) = spawned.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
-    let out = child.wait_with_output();
-    // Something the command left running in the background stays known (the
-    // pin keeps the id ours), so the end of the run or a stop ends it too. A
-    // group with only the pin left is let go.
-    if group_members(pgid) <= 1 {
-        if let Some(Group {
-            pin: Some(mut pin), ..
-        }) = forget_group(pgid)
-        {
-            let _ = pin.kill();
-            let _ = pin.wait();
+        if let Ok(c) = &child {
+            groups.push(c.id() as i32);
         }
-    }
-    let out = out.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    )
+        child
+    };
+    let mut child = child.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    let pgid = child.id() as i32;
+    let mut out = vec![];
+    let read = child.stdout.take().expect("piped").read_to_end(&mut out);
+    // Exited, not yet reaped: the group is let go while its id is still ours.
+    let exited = has_exited(pgid, true);
+    forget_group(pgid);
+    let status = child.wait();
+    read.and(exited)
+        .unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    let status = status.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    (status.success(), String::from_utf8_lossy(&out).into_owned())
 }
 
 fn run_ok(root: &Path, cmd: &str) {

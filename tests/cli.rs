@@ -349,30 +349,6 @@ fn unknown_options_are_refused() {
 }
 
 #[test]
-fn what_a_command_leaves_running_ends_with_the_run() {
-    // The build starts a helper in the background and returns at once; the
-    // helper would write a marker five seconds later.
-    let marker =
-        std::env::temp_dir().join(format!("unproven-cli-helper-marker-{}", std::process::id()));
-    let _ = std::fs::remove_file(&marker);
-    let build = format!("(sleep 5; touch {}) > /dev/null 2>&1 &", marker.display());
-    let r = Repo::shaped(
-        "helper",
-        1,
-        Shape {
-            build: Some(&build),
-            ..Default::default()
-        },
-    );
-    let (code, out) = r.run(&["--copy"]);
-    assert_eq!(code, 0, "{out}");
-    std::thread::sleep(std::time::Duration::from_secs(6));
-    let left = marker.exists();
-    let _ = std::fs::remove_file(&marker);
-    assert!(!left, "a helper the build started outlived the run: {out}");
-}
-
-#[test]
 fn directories_are_copied_and_count_in_the_record() {
     use std::os::unix::fs::PermissionsExt;
     // The build needs an empty directory and a closed one, as they are.

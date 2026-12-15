@@ -84,10 +84,8 @@ When a row takes minutes (a slow build), three options help:
   runs again.
 
 When a row cannot run (a build fails) or the run is stopped, every command still running in any
-copy is stopped and the copies are removed. Each command runs in a process group of its own, and
-anything it leaves running in the background in that group is stopped when the run ends, too
-(before the copies are removed). A process that leaves the group (a daemon that calls `setsid`) is
-not followed.
+copy is stopped (each command runs in a process group of its own) and the copies are removed.
+What a command leaves running in the background after it exits is not followed, as before 0.3.
 
 One run at a time per repository in place: a run holds `.unproven.lock` in the root and another run
 there stops at once (a run with `--copy` does not take it). Add to `.gitignore`:

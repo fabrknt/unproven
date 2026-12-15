@@ -139,6 +139,11 @@ any other agent. It lists the traps that made our own rows read wrong.
   of them would have lost money without their check (a fee taken from a round still pending, or
   from a void round, and a one-sided round paying no one). Tests were added for 11; the other 7
   are redundant, harmless or refused elsewhere, each said so in its row.
+- A private Solidity repository, written with Claude in December 2026: 41 rows, each build several
+  minutes long. With 0.2 the run was on course for four to five hours with the repository locked;
+  0.3 with `--jobs 6 --record` measured all 41 in 49 minutes on copies while work went on. All 41
+  are caught by a test. Seven rows were caught by more tests than they named; once their
+  `tests_fail` was corrected, the rerun compared them again from the record in under a second.
 
 ## Status
 

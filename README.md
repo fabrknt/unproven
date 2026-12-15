@@ -64,18 +64,25 @@ file is either the original or the deletion, and a deletion always has its backu
 
 When a row takes minutes (a slow build), three options help:
 
-- `--copy` works in a temporary copy of the repository; the repository itself is only read, so you
-  can keep working in it while the run goes on. The copy leaves out the names in `ignore` (default
-  `.git`, `target`, `out`, `cache`, `node_modules`, at any depth), so the first build in it starts
-  from nothing. A command that reaches outside the repository's root still reaches the real thing.
+- `--copy` works in a temporary copy of the repository, so you can keep working in it while the run
+  goes on. unproven itself only reads the repository: a row whose `file` leads outside the root (an
+  absolute path, a symlinked directory) is refused. Your commands run in the copy, but one that
+  reaches outside the root by an absolute path or a symlink still reaches the real thing. The copy
+  leaves out the names in `ignore` (default `.git`, `target`, `out`, `cache`, `node_modules`, at
+  any depth), so the first build in it starts from nothing.
 - `--jobs <n>` runs `<n>` rows at once, each in its own copy (it implies `--copy`). Results are
   printed in the file's order all the same.
 - `--record <file>` writes each row's outcome to `<file>` as soon as it is measured. Run again with
   the same file and the rows already there are not run again, as long as the code is the same: the
-  record keeps a fingerprint of every file under the root (but `ignore`, the record and the
-  `unproven.toml` itself), and of the commands and the row's deletion. What a row expects is not
+  record keeps a fingerprint of every file under the root (its path, permissions and contents; but
+  `ignore`, the record and the `unproven.toml` itself), and of the commands and the row's deletion.
+  Anything outside the root that your commands read (a tool's version, a network) is not in it. What a row expects is not
   part of it, so correcting a row's `tests_fail` compares it again without running it. A run that is
-  stopped (a closed laptop, a cancelled job) is continued from where it stopped.
+  stopped (a closed laptop, a cancelled job) is continued from where it stopped; a line it was
+  writing when it stopped is skipped, and that row runs again.
+
+When a row cannot run (a build fails) or the run is stopped, every command still running in any
+copy is stopped and the copies are removed.
 
 One run at a time per repository in place: a run holds `.unproven.lock` in the root and another run
 there stops at once (a run with `--copy` does not take it). Add to `.gitignore`:

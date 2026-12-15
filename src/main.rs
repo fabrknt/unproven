@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -114,10 +114,17 @@ struct Outcome {
 
 /// The file being edited, so a failure or a signal can put it back.
 static EDITING: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// The running fuzzers' process groups, so a signal can stop them. Held
-/// while a fuzzer is spawned and its group recorded, so a signal cannot fall
-/// between the two and leave the group running.
-static FUZZ_PGIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// The process groups of every command running (build, test, probe, fuzzer),
+/// so a signal or an error can stop them. Held while a command is spawned and
+/// its group recorded, so a stop cannot fall between the two and leave the
+/// group running; once `STOPPING` is set, nothing more is spawned.
+static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Set by the first thread that ends the run. Any other thread that would
+/// end it, or start a command, waits for the process to exit instead.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The thread that set `STOPPING`, which may go on ending the run (an error
+/// while putting a file back, during a stop, ends it from the same thread).
+static STOPPER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 /// `<root>/.unproven.lock`, held for the whole run: two runs in one
 /// repository would read each other's deletions as the original.
 static LOCK: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -190,7 +197,8 @@ fn main() {
     // Ctrl-C, a cancelled CI job or a panic must not leave a check deleted.
     // These keep the backup: the main thread may still be writing.
     ctrlc::set_handler(|| {
-        stop_all_fuzzers();
+        begin_stop();
+        stop_all_groups();
         put_back(true);
         remove_copies();
         release_lock();
@@ -199,11 +207,14 @@ fn main() {
     .unwrap_or_else(|e| die(&format!("signal handler: {e}")));
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        stop_all_fuzzers();
+        begin_stop();
+        stop_all_groups();
         put_back(true);
         remove_copies();
         release_lock();
         default_hook(info);
+        // A panic in a worker must not leave the others running.
+        std::process::exit(101);
     }));
 
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
@@ -245,6 +256,15 @@ fn main() {
                 "{}: is a symlink; name the file it points to",
                 c.file
             ));
+        }
+    }
+
+    // With --copy, a claim's file must be inside the root once every symlink
+    // is resolved: a symlinked directory or an absolute path would lead the
+    // deletion out of the copy, into the repository or elsewhere.
+    if opts.copy {
+        for c in &claims.claim {
+            inside(&root, &c.file);
         }
     }
 
@@ -346,6 +366,11 @@ fn main() {
             &skip,
             opts.jobs.min(pending.len()).max(1),
             source.as_deref().unwrap_or_default(),
+            &claims
+                .claim
+                .iter()
+                .map(|c| c.file.as_str())
+                .collect::<Vec<_>>(),
         ),
     };
     if work {
@@ -504,15 +529,16 @@ struct Entry {
 
 impl Record {
     fn open(path: &Path, source: String) -> Record {
-        let old = match std::fs::read_to_string(path) {
+        let old = match std::fs::read(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => die(&format!("{}: {e}", path.display())),
         };
-        // A line cut short by a killed run does not parse, and is skipped.
+        // A line cut short by a killed run does not parse (it may end inside
+        // a character), and is skipped on its own.
         let done = old
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Entry>(l).ok())
             .filter(|e| e.source == source)
             .map(|e| (e.key, e.outcome))
             .collect();
@@ -522,7 +548,7 @@ impl Record {
             .open(path)
             .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
         // Start on a line of its own after a line cut short.
-        if !old.is_empty() && !old.ends_with('\n') {
+        if old.last().is_some_and(|b| *b != b'\n') {
             file.write_all(b"\n")
                 .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
         }
@@ -621,7 +647,8 @@ fn field(h: &mut u64, bytes: &[u8]) {
     fnv(h, bytes);
 }
 
-/// The paths and contents of `files` under `root` (a symlink by its target).
+/// The paths, permissions and contents of `files` under `root` (a symlink by
+/// its target).
 /// Not cryptographic: it tells a changed tree from the same one, nothing
 /// more.
 fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
@@ -637,9 +664,11 @@ fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
             field(&mut h, b"L");
             field(&mut h, target.as_os_str().as_encoded_bytes());
         } else {
+            use std::os::unix::fs::PermissionsExt;
             let bytes =
                 std::fs::read(&abs).unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
             field(&mut h, b"F");
+            field(&mut h, &(meta.permissions().mode() & 0o7777).to_le_bytes());
             field(&mut h, &bytes);
         }
     }
@@ -689,6 +718,7 @@ fn make_copies(
     skip: &[PathBuf],
     n: usize,
     source: &str,
+    claim_files: &[&str],
 ) -> Vec<PathBuf> {
     let base = std::env::temp_dir().join(format!("unproven-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -707,10 +737,28 @@ fn make_copies(
             if fingerprint(&dst, &walk(&dst, ignore, &[])) != source {
                 die("the repository changed while it was being copied; run again");
             }
+            for file in claim_files {
+                inside(&dst, file);
+            }
             eprintln!("copy {}: {}", k + 1, dst.display());
             dst
         })
         .collect()
+}
+
+/// `rel` under `dir`, every symlink resolved, is still inside `dir`.
+fn inside(dir: &Path, rel: &str) {
+    let resolved = dir
+        .join(rel)
+        .canonicalize()
+        .unwrap_or_else(|e| die(&format!("{rel}: {e}")));
+    if Path::new(rel).is_absolute() || !resolved.starts_with(dir) {
+        die(&format!(
+            "{rel}: leads outside {} (to {}); --copy edits only files inside the root",
+            dir.display(),
+            resolved.display()
+        ));
+    }
 }
 
 fn copy_entry(from: &Path, to: &Path) {
@@ -1095,7 +1143,7 @@ fn fuzz(
 ) -> Result<Vec<String>, String> {
     use std::os::unix::process::CommandExt;
     let spawned = {
-        let mut groups = FUZZ_PGIDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut groups = spawn_lock();
         let spawned = Command::new("sh")
             .arg("-c")
             .arg(format!("{cmd} 2>&1"))
@@ -1246,22 +1294,52 @@ fn fuzz(
     Ok(findings)
 }
 
-/// Stops every running fuzzer (on a signal or an error).
-fn stop_all_fuzzers() {
-    let mut groups = FUZZ_PGIDS.lock().unwrap_or_else(|e| e.into_inner());
+/// Marks the run as ending. A second caller (another worker's error, a
+/// signal during a stop) waits for the first to exit the process.
+fn begin_stop() {
+    let me = std::thread::current().id();
+    let mut stopper = STOPPER.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        if *stopper == Some(me) {
+            return;
+        }
+        drop(stopper);
+        loop {
+            std::thread::park();
+        }
+    }
+    *stopper = Some(me);
+}
+
+/// `GROUPS`, to spawn a command under; once the run is ending, waits for the
+/// exit instead, so nothing new starts.
+fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
+    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.load(Ordering::SeqCst) {
+        drop(groups);
+        loop {
+            std::thread::park();
+        }
+    }
+    groups
+}
+
+/// Stops every running command (on a signal or an error).
+fn stop_all_groups() {
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
     for pgid in groups.drain(..) {
         stop_group(pgid);
     }
 }
 
 fn forget_group(pgid: i32) {
-    FUZZ_PGIDS
+    GROUPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|g| *g != pgid);
 }
 
-/// Interrupts a fuzzer's process group, then kills whatever is left.
+/// Interrupts a command's process group, then kills whatever is left.
 fn stop_group(pgid: i32) {
     if pgid <= 0 {
         return;
@@ -1290,13 +1368,31 @@ fn stop_group(pgid: i32) {
         .status();
 }
 
+/// Runs `cmd` in a process group of its own, known to `GROUPS` while it
+/// runs, so an error elsewhere or a signal stops it before copies are
+/// removed.
 fn output(root: &Path, cmd: &str) -> (bool, String) {
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{cmd} 2>&1"))
-        .current_dir(root)
-        .output()
-        .unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    use std::os::unix::process::CommandExt;
+    let child = {
+        let mut groups = spawn_lock();
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{cmd} 2>&1"))
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn();
+        if let Ok(c) = &child {
+            groups.push(c.id() as i32);
+        }
+        child
+    };
+    let child = child.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
+    let pgid = child.id() as i32;
+    let out = child.wait_with_output();
+    forget_group(pgid);
+    let out = out.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1521,13 +1617,20 @@ fn default_fuzz_alive() -> String {
 }
 
 fn die(msg: &str) -> ! {
+    begin_stop();
     eprintln!("unproven: {msg}");
-    stop_all_fuzzers();
+    stop_all_groups();
     put_back(false);
-    finish(2);
+    end(2);
 }
 
 fn finish(code: i32) -> ! {
+    begin_stop();
+    stop_all_groups();
+    end(code);
+}
+
+fn end(code: i32) -> ! {
     release_lock();
     remove_copies();
     std::process::exit(code);

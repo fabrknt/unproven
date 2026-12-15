@@ -465,7 +465,8 @@ fn main() {
         println!("{mismatched} row(s) measured differently, {missing} row(s) missing from a page");
         finish(1);
     }
-    release_lock();
+    // Ends whatever the commands left running, and lets go of the lock.
+    finish(0);
 }
 
 /// Deletes the row's check in `dir`, rebuilds, measures, and puts the check
@@ -597,9 +598,10 @@ fn is_ours(name: &str) -> bool {
         || name.ends_with(".unproven-restore")
 }
 
-/// Every file under `root` (relative, sorted), leaving out `ignore`d names at
-/// any depth, unproven's own files and the absolute paths in `skip`. A
-/// symlink is listed as itself, not followed.
+/// Every file and directory under `root` (relative, sorted, a directory
+/// before what is in it), leaving out `ignore`d names at any depth,
+/// unproven's own files and the absolute paths in `skip`. A symlink is listed
+/// as itself, not followed.
 fn walk(root: &Path, ignore: &[String], skip: &[PathBuf]) -> Vec<PathBuf> {
     fn into(root: &Path, rel: &Path, ignore: &[String], skip: &[PathBuf], out: &mut Vec<PathBuf>) {
         let dir = root.join(rel);
@@ -620,6 +622,7 @@ fn walk(root: &Path, ignore: &[String], skip: &[PathBuf]) -> Vec<PathBuf> {
                 .file_type()
                 .unwrap_or_else(|e| die(&format!("{}: {e}", rel.display())));
             if ft.is_dir() {
+                out.push(rel.clone());
                 into(root, &rel, ignore, skip, out);
             } else {
                 out.push(rel);
@@ -648,7 +651,7 @@ fn field(h: &mut u64, bytes: &[u8]) {
 }
 
 /// The paths, permissions and contents of `files` under `root` (a symlink by
-/// its target).
+/// its target, a directory by its permissions).
 /// Not cryptographic: it tells a changed tree from the same one, nothing
 /// more.
 fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
@@ -658,13 +661,16 @@ fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
         field(&mut h, rel.as_os_str().as_encoded_bytes());
         let meta = std::fs::symlink_metadata(&abs)
             .unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
+        use std::os::unix::fs::PermissionsExt;
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&abs)
                 .unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
             field(&mut h, b"L");
             field(&mut h, target.as_os_str().as_encoded_bytes());
+        } else if meta.is_dir() {
+            field(&mut h, b"D");
+            field(&mut h, &(meta.permissions().mode() & 0o7777).to_le_bytes());
         } else {
-            use std::os::unix::fs::PermissionsExt;
             let bytes =
                 std::fs::read(&abs).unwrap_or_else(|e| die(&format!("{}: {e}", abs.display())));
             field(&mut h, b"F");
@@ -734,6 +740,11 @@ fn make_copies(
             for rel in &files {
                 copy_entry(&root.join(rel), &dst.join(rel));
             }
+            // Directories take their permissions last, deepest first, so a
+            // read-only one is filled before it is closed.
+            for rel in files.iter().rev() {
+                set_dir_mode(&root.join(rel), &dst.join(rel));
+            }
             if fingerprint(&dst, &walk(&dst, ignore, &[])) != source {
                 die("the repository changed while it was being copied; run again");
             }
@@ -767,7 +778,9 @@ fn copy_entry(from: &Path, to: &Path) {
     }
     let meta = std::fs::symlink_metadata(from)
         .unwrap_or_else(|e| die(&format!("{}: {e}", from.display())));
-    let done = if meta.file_type().is_symlink() {
+    let done = if meta.is_dir() {
+        std::fs::create_dir_all(to)
+    } else if meta.file_type().is_symlink() {
         std::fs::read_link(from).and_then(|t| std::os::unix::fs::symlink(t, to))
     } else {
         std::fs::copy(from, to).map(|_| ())
@@ -775,8 +788,29 @@ fn copy_entry(from: &Path, to: &Path) {
     done.unwrap_or_else(|e| die(&format!("{} -> {}: {e}", from.display(), to.display())));
 }
 
+fn set_dir_mode(from: &Path, to: &Path) {
+    let meta = std::fs::symlink_metadata(from)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", from.display())));
+    if meta.is_dir() {
+        std::fs::set_permissions(to, meta.permissions())
+            .unwrap_or_else(|e| die(&format!("{}: {e}", to.display())));
+    }
+}
+
 fn remove_copies() {
     if let Some(base) = COPIES.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // A directory copied read-only is opened up first, or its contents
+        // could not be removed.
+        fn open_up(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    open_up(&e.path());
+                }
+            }
+        }
+        open_up(&base);
         let _ = std::fs::remove_dir_all(base);
     }
 }
@@ -1210,7 +1244,7 @@ fn fuzz(
         let gone = match child.try_wait() {
             Ok(status) => status.is_some(),
             Err(e) => {
-                stop_group(pgid);
+                stop_group(pgid, FUZZ_GRACE);
                 forget_group(pgid);
                 return Err(format!("waiting for `{cmd}`: {e}"));
             }
@@ -1247,7 +1281,7 @@ fn fuzz(
             }
         }
     }
-    stop_group(pgid);
+    stop_group(pgid, FUZZ_GRACE);
     // Stopped at the clock: read everything it wrote before it stopped, to
     // the end of the pipe, so a finding printed just before the deadline is
     // not lost. If the pipe does not close, the output is not known whole.
@@ -1327,9 +1361,8 @@ fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
 /// Stops every running command (on a signal or an error).
 fn stop_all_groups() {
     let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    for pgid in groups.drain(..) {
-        stop_group(pgid);
-    }
+    let all: Vec<i32> = groups.drain(..).collect();
+    stop_groups(&all, 1);
 }
 
 fn forget_group(pgid: i32) {
@@ -1339,33 +1372,50 @@ fn forget_group(pgid: i32) {
         .retain(|g| *g != pgid);
 }
 
-/// Interrupts a command's process group, then kills whatever is left.
-fn stop_group(pgid: i32) {
-    if pgid <= 0 {
-        return;
-    }
-    let group = format!("-{pgid}");
-    let _ = Command::new("kill")
-        .args(["-INT", "--", &group])
+/// Whether any process is left in the group.
+fn group_alive(pgid: i32) -> bool {
+    Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
         .stderr(Stdio::null())
-        .status();
-    let stop = Instant::now() + Duration::from_secs(10);
-    // The group is gone when `kill -0` finds no process in it.
-    while Instant::now() < stop {
-        let gone = !Command::new("kill")
-            .args(["-0", "--", &group])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if gone {
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Seconds a fuzzer is given after SIGINT to stop on its own, as before 0.3.
+const FUZZ_GRACE: u64 = 9;
+
+/// Interrupts a command's process group, then terminates and finally kills
+/// whatever is left after `grace` seconds. SIGINT alone is not enough: a
+/// non-interactive shell starts its background jobs with SIGINT ignored, and
+/// a shell waiting on a child can outlive SIGTERM.
+fn stop_group(pgid: i32, grace: u64) {
+    stop_groups(&[pgid], grace);
+}
+
+/// `stop_group` for several groups at once: each signal goes to all of
+/// them, then the wait is shared.
+fn stop_groups(pgids: &[i32], grace: u64) {
+    let mut left: Vec<i32> = pgids.iter().copied().filter(|p| *p > 0).collect();
+    for (signal, wait) in [("-INT", grace), ("-TERM", 1), ("-KILL", 0)] {
+        for pgid in &left {
+            let _ = Command::new("kill")
+                .args([signal, "--", &format!("-{pgid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+        let stop = Instant::now() + Duration::from_secs(wait);
+        // A group is gone when `kill -0` finds no process in it.
+        loop {
+            left.retain(|p| group_alive(*p));
+            if left.is_empty() || Instant::now() >= stop {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if left.is_empty() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &group])
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Runs `cmd` in a process group of its own, known to `GROUPS` while it
@@ -1391,7 +1441,11 @@ fn output(root: &Path, cmd: &str) -> (bool, String) {
     let child = child.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
     let pgid = child.id() as i32;
     let out = child.wait_with_output();
-    forget_group(pgid);
+    // Something the command left running in the background stays known, so
+    // the end of the run (or a stop) ends it too; an empty group is let go.
+    if !group_alive(pgid) {
+        forget_group(pgid);
+    }
     let out = out.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
     (
         out.status.success(),
@@ -1503,6 +1557,9 @@ fn put_back(keep_backup: bool) {
             }
         }
         _ => {
+            // Let go of the lock first: a stop already under way (a signal)
+            // needs it to finish, and this thread would wait for that stop.
+            drop(editing);
             eprintln!(
                 "unproven: could not put {} back; the original is in {}",
                 file.display(),

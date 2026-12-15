@@ -74,15 +74,17 @@ When a row takes minutes (a slow build), three options help:
   printed in the file's order all the same.
 - `--record <file>` writes each row's outcome to `<file>` as soon as it is measured. Run again with
   the same file and the rows already there are not run again, as long as the code is the same: the
-  record keeps a fingerprint of every file under the root (its path, permissions and contents; but
-  `ignore`, the record and the `unproven.toml` itself), and of the commands and the row's deletion.
-  Anything outside the root that your commands read (a tool's version, a network) is not in it. What a row expects is not
-  part of it, so correcting a row's `tests_fail` compares it again without running it. A run that is
-  stopped (a closed laptop, a cancelled job) is continued from where it stopped; a line it was
-  writing when it stopped is skipped, and that row runs again.
+  record keeps a fingerprint of every file and directory under the root (path, permissions and
+  contents; but `ignore`, the record and the `unproven.toml` itself), and of the commands and the
+  row's deletion. Anything outside the root that your commands read (a tool's version, a network)
+  is not in it. What a row expects is not part of it, so correcting a row's `tests_fail` compares
+  it again without running it. A run that is stopped (a closed laptop, a cancelled job) is
+  continued from where it stopped; a line it was writing when it stopped is skipped, and that row
+  runs again.
 
 When a row cannot run (a build fails) or the run is stopped, every command still running in any
-copy is stopped and the copies are removed.
+copy is stopped and the copies are removed. Each command runs in a process group of its own, and
+anything it leaves running in the background (in that group) is stopped when the run ends, too.
 
 One run at a time per repository in place: a run holds `.unproven.lock` in the root and another run
 there stops at once (a run with `--copy` does not take it). Add to `.gitignore`:

@@ -325,7 +325,9 @@ fn a_failing_worker_stops_the_others_and_removes_the_copies() {
     let (code, out) = r.run(&["--jobs", "4", "--no-baseline"]);
     assert_eq!(code, 2, "{out}");
     std::thread::sleep(std::time::Duration::from_secs(4));
-    assert!(!marker.exists(), "a test kept running after the run ended");
+    let left = marker.exists();
+    let _ = std::fs::remove_file(&marker);
+    assert!(!left, "a test kept running after the run ended");
     assert_eq!(r.copies_left(), 0);
 }
 
@@ -344,4 +346,66 @@ fn unknown_options_are_refused() {
     assert_eq!(r.run(&["--jobz", "2"]).0, 2);
     assert_eq!(r.run(&["--jobs", "0"]).0, 2);
     assert_eq!(r.run(&["--jobs"]).0, 2);
+}
+
+#[test]
+fn what_a_command_leaves_running_ends_with_the_run() {
+    // The build starts a helper in the background and returns at once; the
+    // helper would write a marker five seconds later.
+    let marker =
+        std::env::temp_dir().join(format!("unproven-cli-helper-marker-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let build = format!("(sleep 5; touch {}) > /dev/null 2>&1 &", marker.display());
+    let r = Repo::shaped(
+        "helper",
+        1,
+        Shape {
+            build: Some(&build),
+            ..Default::default()
+        },
+    );
+    let (code, out) = r.run(&["--copy"]);
+    assert_eq!(code, 0, "{out}");
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let left = marker.exists();
+    let _ = std::fs::remove_file(&marker);
+    assert!(!left, "a helper the build started outlived the run: {out}");
+}
+
+#[test]
+fn directories_are_copied_and_count_in_the_record() {
+    use std::os::unix::fs::PermissionsExt;
+    // The build needs an empty directory and a closed one, as they are.
+    let r = Repo::shaped(
+        "dirs",
+        1,
+        Shape {
+            build: Some("test -d empty && test \"$(ls -ld closed | cut -c1-10)\" = drwx------"),
+            ..Default::default()
+        },
+    );
+    std::fs::create_dir(r.path("repo/empty")).unwrap();
+    std::fs::create_dir(r.path("repo/closed")).unwrap();
+    std::fs::write(r.path("repo/closed/x"), "x").unwrap();
+    std::fs::set_permissions(
+        r.path("repo/closed"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let rec = r.path("rec.jsonl");
+    let rec = rec.to_str().unwrap();
+    let (code, out) = r.run(&["--copy", "--record", rec]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(r.copies_left(), 0);
+    let runs = r.runs();
+    // A directory's permissions changed: not reused, and the build now fails.
+    std::fs::set_permissions(
+        r.path("repo/closed"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let (code, out) = r.run(&["--copy", "--record", rec]);
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(r.runs(), runs);
+    assert_eq!(r.copies_left(), 0);
 }

@@ -118,7 +118,17 @@ static EDITING: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// so a signal or an error can stop them. Held while a command is spawned and
 /// its group recorded, so a stop cannot fall between the two and leave the
 /// group running; once `STOPPING` is set, nothing more is spawned.
-static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static GROUPS: Mutex<Vec<Group>> = Mutex::new(Vec::new());
+
+/// A process group unproven started. A group id is a process id, and once a
+/// group is empty the id can be handed to an unrelated process, which a later
+/// signal would then reach. So a group is signalled only while it is pinned:
+/// by its `pin`, a process of ours that sleeps in it until the group is
+/// stopped, or (a fuzzer) by its leader, not reaped until it is stopped.
+struct Group {
+    pgid: i32,
+    pin: Option<std::process::Child>,
+}
 /// Set by the first thread that ends the run. Any other thread that would
 /// end it, or start a command, waits for the process to exit instead.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -440,7 +450,8 @@ fn main() {
     if !opts.copy && work {
         run_ok(&root, &claims.build);
     }
-    remove_copies();
+    // The copies are removed by `finish`, after what the commands left
+    // running there is stopped.
 
     let outs = board.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut tally = [0usize; 4];
@@ -1186,7 +1197,10 @@ fn fuzz(
             .process_group(0)
             .spawn();
         if let Ok(child) = &spawned {
-            groups.push(child.id() as i32);
+            groups.push(Group {
+                pgid: child.id() as i32,
+                pin: None,
+            });
         }
         spawned
     };
@@ -1297,15 +1311,17 @@ fn fuzz(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = child.wait();
                     forget_group(pgid);
+                    let _ = child.wait();
                     return Err(format!("`{cmd}` was stopped, but its output did not close"));
                 }
             }
         }
     }
-    let status = child.wait();
+    // Let go of the group before its leader is reaped: after that the id is
+    // no longer ours to signal.
     forget_group(pgid);
+    let status = child.wait();
     let status = status.map_err(|e| format!("waiting for `{cmd}`: {e}"))?;
     // A finding the row expects shows the fuzzer ran. Anything else must
     // have run to the clock, saying all along that it was alive.
@@ -1347,7 +1363,7 @@ fn begin_stop() {
 
 /// `GROUPS`, to spawn a command under; once the run is ending, waits for the
 /// exit instead, so nothing new starts.
-fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
+fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<Group>> {
     let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
     if STOPPING.load(Ordering::SeqCst) {
         drop(groups);
@@ -1361,15 +1377,25 @@ fn spawn_lock() -> std::sync::MutexGuard<'static, Vec<i32>> {
 /// Stops every running command (on a signal or an error).
 fn stop_all_groups() {
     let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    let all: Vec<i32> = groups.drain(..).collect();
-    stop_groups(&all, 1);
+    let all: Vec<Group> = groups.drain(..).collect();
+    stop_groups(all, 1);
 }
 
-fn forget_group(pgid: i32) {
-    GROUPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|g| *g != pgid);
+/// Takes the group out of `GROUPS`, so nothing signals it any more.
+fn forget_group(pgid: i32) -> Option<Group> {
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = groups.iter().position(|g| g.pgid == pgid)?;
+    Some(groups.remove(i))
+}
+
+/// The processes in the group, by `pgrep -g`.
+fn group_members(pgid: i32) -> usize {
+    Command::new("pgrep")
+        .args(["-g", &pgid.to_string()])
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+        .unwrap_or(0)
 }
 
 /// Whether any process is left in the group.
@@ -1389,24 +1415,31 @@ const FUZZ_GRACE: u64 = 9;
 /// non-interactive shell starts its background jobs with SIGINT ignored, and
 /// a shell waiting on a child can outlive SIGTERM.
 fn stop_group(pgid: i32, grace: u64) {
-    stop_groups(&[pgid], grace);
+    stop_groups(vec![Group { pgid, pin: None }], grace);
 }
 
 /// `stop_group` for several groups at once: each signal goes to all of
 /// them, then the wait is shared.
-fn stop_groups(pgids: &[i32], grace: u64) {
-    let mut left: Vec<i32> = pgids.iter().copied().filter(|p| *p > 0).collect();
+fn stop_groups(groups: Vec<Group>, grace: u64) {
+    let mut left: Vec<Group> = groups.into_iter().filter(|g| g.pgid > 0).collect();
     for (signal, wait) in [("-INT", grace), ("-TERM", 1), ("-KILL", 0)] {
-        for pgid in &left {
+        for g in &left {
             let _ = Command::new("kill")
-                .args([signal, "--", &format!("-{pgid}")])
+                .args([signal, "--", &format!("-{}", g.pgid)])
                 .stderr(Stdio::null())
                 .status();
         }
         let stop = Instant::now() + Duration::from_secs(wait);
-        // A group is gone when `kill -0` finds no process in it.
+        // A group is gone when `kill -0` finds no process in it. A pin that
+        // has exited is reaped, or it would stay in the group as a zombie;
+        // a group with members left goes on existing without it.
         loop {
-            left.retain(|p| group_alive(*p));
+            left.retain_mut(|g| {
+                if let Some(pin) = &mut g.pin {
+                    let _ = pin.try_wait();
+                }
+                group_alive(g.pgid)
+            });
             if left.is_empty() || Instant::now() >= stop {
                 break;
             }
@@ -1423,28 +1456,46 @@ fn stop_groups(pgids: &[i32], grace: u64) {
 /// removed.
 fn output(root: &Path, cmd: &str) -> (bool, String) {
     use std::os::unix::process::CommandExt;
-    let child = {
+    let spawned = {
         let mut groups = spawn_lock();
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{cmd} 2>&1"))
-            .current_dir(root)
+        // The pin first: the group is named after it and lives as long as it.
+        let pin = Command::new("sleep")
+            .arg("2147483647")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .process_group(0)
             .spawn();
-        if let Ok(c) = &child {
-            groups.push(c.id() as i32);
-        }
-        child
+        pin.and_then(|pin| {
+            let pgid = pin.id() as i32;
+            groups.push(Group {
+                pgid,
+                pin: Some(pin),
+            });
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("{cmd} 2>&1"))
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .process_group(pgid)
+                .spawn()
+                .map(|child| (pgid, child))
+        })
     };
-    let child = child.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
-    let pgid = child.id() as i32;
+    let (pgid, child) = spawned.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
     let out = child.wait_with_output();
-    // Something the command left running in the background stays known, so
-    // the end of the run (or a stop) ends it too; an empty group is let go.
-    if !group_alive(pgid) {
-        forget_group(pgid);
+    // Something the command left running in the background stays known (the
+    // pin keeps the id ours), so the end of the run or a stop ends it too. A
+    // group with only the pin left is let go.
+    if group_members(pgid) <= 1 {
+        if let Some(Group {
+            pin: Some(mut pin), ..
+        }) = forget_group(pgid)
+        {
+            let _ = pin.kill();
+            let _ = pin.wait();
+        }
     }
     let out = out.unwrap_or_else(|e| die(&format!("{cmd}: {e}")));
     (
